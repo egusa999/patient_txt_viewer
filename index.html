@@ -253,6 +253,8 @@
     object-fit:cover;
     object-position:top;
   }
+  /* バイタルのグラフ(詳細表示の先頭。横長なので切らずに全体を表示) */
+  .vital-box img{ max-height:none; object-fit:contain; }
   .ward-group{
     margin-bottom:16px;
     border:1px solid var(--line);
@@ -506,7 +508,7 @@
   <div class="brand">
     <span class="ring-dots"><span></span><span></span><span></span></span>
     <div>
-      <h1>病棟テキストビューア<span class="ver">v48</span></h1> <!-- sw.js の CACHE_VERSION と同じ値に更新すること -->
+      <h1>病棟テキストビューア<span class="ver">v49</span></h1> <!-- sw.js の CACHE_VERSION と同じ値に更新すること -->
       <div class="sub">WARD &nbsp;/&nbsp; ROOM &nbsp;TEXT&nbsp; VIEWER</div>
     </div>
   </div>
@@ -551,6 +553,10 @@
             <div class="chip-row" id="chipRow"></div>
           </div>
           <div class="detail-pid" id="detailPid"></div>
+          <button type="button" class="surgery-box vital-box" id="vitalBox" hidden>
+            <div class="surgery-cap" id="vitalCap"></div>
+            <img id="vitalImg" alt="バイタルのグラフ">
+          </button>
           <div class="detail-body" id="detailBody"></div>
           <div class="memo-box">
             <textarea id="memoText" placeholder="メモ(カルテ「#」欄へ転記。行頭に ■ / 【 を付けると太字になります)"></textarea>
@@ -659,8 +665,41 @@
   }
   surgeryBox.addEventListener('click', () => openWardMap(SURGERY_MAP_NAME));
 
-  function openWardMap(wardName){
-    const entry = wardImages.get(wardName);
+  // ---------- バイタルのグラフ(dwh_scraping作成。「バイタル_<患者ID>_YYYYMMDD_HHMMSS.jpg」、患者ごとに最新1枚) ----------
+  const VITAL_RE = /^バイタル_(\d+)_(\d{8})_(\d{6})\.jpe?g$/i;
+  let vitalImages = new Map(); // 先頭0を除いた患者ID -> { file, stamp }
+  function pidKey(pid){ return pid ? String(pid).replace(/^0+/, '') || '0' : ''; }
+  function considerVitalFile(name, file){
+    const m = name.match(VITAL_RE);
+    if (!m) return false;
+    const key = pidKey(m[1]);
+    const stamp = m[2] + m[3];
+    const existing = vitalImages.get(key);
+    if (!existing || stamp > existing.stamp) vitalImages.set(key, { file, stamp });
+    return true;
+  }
+  const vitalBox = document.getElementById('vitalBox');
+  const vitalImg = document.getElementById('vitalImg');
+  const vitalCap = document.getElementById('vitalCap');
+  let vitalUrl = null;
+  let vitalEntry = null;
+  function updateVitalBox(rec){
+    if (vitalUrl){ URL.revokeObjectURL(vitalUrl); vitalUrl = null; }
+    vitalEntry = rec && rec.pid ? vitalImages.get(pidKey(rec.pid)) || null : null;
+    if (!vitalEntry){
+      vitalBox.hidden = true;
+      vitalImg.removeAttribute('src');
+      return;
+    }
+    vitalUrl = URL.createObjectURL(vitalEntry.file);
+    vitalImg.src = vitalUrl;
+    const st = vitalEntry.stamp;
+    vitalCap.textContent = `バイタル(${Number(st.slice(4, 6))}/${Number(st.slice(6, 8))} ${st.slice(8, 10)}:${st.slice(10, 12)}作成・タップで拡大)`;
+    vitalBox.hidden = false;
+  }
+  vitalBox.addEventListener('click', () => { if (vitalEntry) openWardMap('バイタル', vitalEntry); });
+
+  function openWardMap(wardName, entry = wardImages.get(wardName)){
     if (!entry) return;
     if (currentMapUrl) URL.revokeObjectURL(currentMapUrl);
     // Android(SAF/クラウド経由)ではFile.typeが空や不正になることがあり、
@@ -1027,6 +1066,7 @@
     if (readFailed) notes.push(`${readFailed} 件は読み取りに失敗(⟳で選び直し)`);
     const mapCount = [...wardImages.keys()].filter(k => k !== SURGERY_MAP_NAME).length;
     notes.push(`病棟マップ ${mapCount} 枚`);
+    if (vitalImages.size) notes.push(`バイタル ${vitalImages.size} 名分`);
     if (dupCount) notes.push(`同一患者の重複 ${dupCount} 件は最新のみ表示`);
     statusLine.textContent = `${records.length} 件を読み込みました${notes.length ? `（${notes.join('、')}）` : ''}。`;
   }
@@ -1308,6 +1348,7 @@
       <span class="chip chip-room">${escapeHtml(rec.room)}</span>
     `;
     detailPid.textContent = `${maskPid(rec.pid)}${rec.demo ? ' ・ ' + rec.demo : ''}`;
+    updateVitalBox(rec);
     renderDetailText(rec.text);
     detailBody.scrollTop = 0;
     flipCard.classList.add('flipped');
@@ -1365,6 +1406,7 @@
     statusLine.textContent = '読み込み中…';
     listScroll.innerHTML = '';
     wardImages = new Map();
+    vitalImages = new Map();
     surgeryBox.hidden = true;
     folderField.textContent = label;
     readFailed = 0;
@@ -1397,6 +1439,18 @@
           const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
           considerWardMapFile(png[1], new File([bytes], png[1], { type: 'image/png', lastModified: file.lastModified }));
         } catch (e){ /* 壊れた画像は無視(患者一覧には影響させない) */ }
+        continue;
+      }
+      // バイタルのグラフ: 「バイタル_<患者ID>_YYYYMMDD_HHMMSS.jpg」、本文はbase64のJPEG。解析除外には数えない
+      const jpg = p.name.match(/^(.+?\.jpe?g)(?:\s*\(base64\))?$/i);
+      if (jpg){
+        try {
+          const bin = atob(p.text.replace(/\s+/g, ''));
+          const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+          if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF){
+            considerVitalFile(jpg[1], new File([bytes], jpg[1], { type: 'image/jpeg', lastModified: file.lastModified }));
+          }
+        } catch (e){ /* 壊れた画像は無視 */ }
         continue;
       }
       const rec = parseRecord(p.name, p.text);
